@@ -1,106 +1,139 @@
-# Skeleton Data Preprocessing Pipeline
+# Skeleton 2D Preprocessing Pipeline
 
-Dự án xử lý video để trích xuất và tiền xử lý dữ liệu skeleton 2D cho các ứng dụng phân tích hành động.
+Pipeline xử lý video thành dữ liệu skeleton 2D (`.npz`) cho bài toán nhận dạng hành động.
 
-## Các bước xử lý dữ liệu
+## Tổng quan
 
-### Bước 1: Video → 2D pose → raw skeleton
+Pipeline gồm 4 bước chính:
 
-**Mục tiêu**: Trích xuất vị trí khớp (joints) từ video sử dụng mô hình YOLO-Pose
+1. `skeleton_raw.py`
+- Đọc video từ `data/`
+- Detect người bằng YOLO (`models/yolov8n.pt`)
+- Lọc bbox nhỏ/méo (hữu ích khi object bị che khuất)
+- Chạy RTMPose (`models/rtmpose_s.onnx`)
+- Tracking theo `track_id`
+- Xuất `.skeleton` vào `skeletons/`
 
-**Chi tiết xử lý**:
-- Dùng YOLO-pose để phát hiện 17 joints mỗi người trên từng frame
-- Theo dõi body track qua frame, gán track_id
-- Lưu file txt `.skeleton` với cấu trúc:
-  ```
-  số frame
-  số body mỗi frame
-  track_id, num_joints, rồi x y conf cho từng joint
-  ```
+2. `get_raw_skes_data_2d.py`
+- Đọc toàn bộ `.skeleton`
+- Gom theo `track_id`
+- Lưu `raw_data/raw_skes_data_2d.pkl`
+- Lưu thống kê frame vào `raw_data/frames_cnt.txt`
 
-**File liên quan**: `skeleton_raw.py`
+3. `get_raw_denoised_data_2d.py`
+- Denoise theo chiều dài track + spread
+- Giữ tối đa 2 actor
+- Remove frame thiếu dữ liệu
+- Lưu:
+  - `denoised_data/raw_denoised_joints_2d.pkl`
+  - `denoised_data/raw_denoised_confidence_2d.pkl`
+  - `denoised_data/frames_cnt_2d.txt`
 
----
+4. `seq_transformation_2d.py`
+- Tịnh tiến tọa độ theo hip-center
+- Align/pad sequence về cùng số frame
+- Tạo one-hot label
+- Xuất dataset cuối: `dataset_2d_full.npz`
 
-### Bước 2: Raw skeleton → Raw skeleton sequences / Body track
+## Cấu trúc thư mục quan trọng
 
-**Mục tiêu**: Tổ chức dữ liệu skeleton thành các sequence theo track_id
+- `data/`: video input (`.mp4`, `.avi`, `.mov`, `.mkv`)
+- `models/`: model files
+  - `yolov8n.pt`
+  - `rtmpose_s.onnx`
+- `skeletons/`: output bước 1
+- `raw_data/`: output bước 2
+- `denoised_data/`: output bước 3
+- `dataset_2d_full.npz`: output cuối
 
-**Chi tiết xử lý**:
-- Đọc file `.skeleton` và gom mỗi track id thành body track theo thời gian
-- Bỏ các frame không có body, tính số frame mỗi file
-- Tạo dữ liệu raw lưu dưới định dạng `.pkl`
+## Cài đặt
 
-**File liên quan**: `get_raw_skes_data_2d.py`
+`pyproject.toml` hiện khai báo:
 
----
+- Python `>=3.14`
+- `numpy`
+- `opencv-python`
+- `onnxruntime-gpu`
+- `ultralytics`
+- `logging`
+- `argparse`
 
-### Bước 3: Denoise / Chọn top N actor / Remove missing frames
-
-**Mục tiêu**: Làm sạch và lọc dữ liệu
-
-**Chi tiết xử lý**:
-- Lọc nhiễu: loại body quá ngắn, loại track nhiễu/high spread
-- Config chọn tối đa bao nhiêu người cho 1 sample
-- Loại frame hoàn toàn missing
-- Ghi dữ liệu denoised ra file `.pkl`
-
-**File liên quan**: `get_raw_denoised_data_2d.py`
-
----
-
-### Bước 4: Normalize + Align frames + Save NPZ
-
-**Mục tiêu**: Chuẩn hoá và lưu dataset cuối cùng
-
-**Chi tiết xử lý**:
-- Chuẩn hoá toạ độ: dịch joints về origin dựa trên midpoint hai hông
-- Đều hoá độ dài sequence: pad về cùng max_num_frames trong dataset
-- Lưu dataset cuối: file `.npz` chứa:
-  - x, y: toạ độ joints
-  - label: nhãn hành động (nếu có)
-  - confidence: độ tin cậy phát hiện
-  - frames_cnt: số frame có dữ liệu
-  - names: tên video/sequence
-
-**File liên quan**: `seq_transformation_2d.py`, `build_skeleton_labels.py`
-
----
-
-
-
-## Định dạng dữ liệu
-
-- **Input**: Video files (`.mp4`, `.avi`, v.v.)
-- **Intermediate**: 
-  - `.skeleton`: File text chứa thông tin skeleton thô
-  - `.pkl`: File pickle chứa dữ liệu sequence
-- **Output**: `.npz`: File numpy compressed chứa dataset cuối cùng
-
-## Yêu cầu
-
-- Python 3.9
-- YOLO-Pose model
-- Các thư viện: numpy, pickle, opencv (và các thư viện khác tuỳ theo các script cụ thể)
-
-## Cách sử dụng
-
-Chạy các bước lần lượt theo thứ tự:
+Ví dụ cài nhanh:
 
 ```bash
-# Bước 1
+pip install -U numpy opencv-python onnxruntime-gpu ultralytics logging argparse
+```
+
+## Chạy pipeline
+
+### Cách 1: chạy từng bước
+
+```bash
 python skeleton_raw.py
-
-# Bước 2
 python get_raw_skes_data_2d.py
-
-# Bước 3
 python get_raw_denoised_data_2d.py
-
-# Bước 4
 python seq_transformation_2d.py
 ```
 
----
+### Cách 2: chạy bằng CLI tổng hợp (`demo_test.py`)
 
-**Ghi chú**: Xem chi tiết cấu hình và tham số trong từng file script.
+Mode hiện tại:
+
+- `-full` hoặc `--full`: chạy preprocess + demo video
+- `--pre`: chỉ preprocess
+- `--demo`: chỉ demo video
+- Nếu không truyền mode: mặc định chạy full
+
+Ví dụ:
+
+```bash
+# Full pipeline + tạo video demo output
+python demo_test.py -full
+
+# Chỉ preprocess
+python demo_test.py --pre
+
+# Chỉ demo video
+python demo_test.py --demo -i data/video.mp4 -o output.mp4
+```
+
+Tham số model khi chạy demo:
+
+```bash
+python demo_test.py --demo \
+  --model-dir models \
+  --yolo-model models/yolov8n.pt \
+  --pose-model models/rtmpose_s.onnx
+```
+
+## Tham số quan trọng trong `skeleton_raw.py`
+
+- `MAX_PERSON`: số người tối đa mỗi frame
+- `CONF_THRES`: ngưỡng confidence keypoint
+- `MIN_BBOX_AREA_PX`: ngưỡng diện tích bbox tối thiểu (pixel)
+- `MIN_BBOX_AREA_RATIO`: ngưỡng diện tích tối thiểu theo tỉ lệ frame
+- `MIN_BBOX_ASPECT_RATIO`, `MAX_BBOX_ASPECT_RATIO`: lọc bbox quá mỏng/quá ngang
+- `MAX_CENTER_DISTANCE`, `MAX_JOINT_DISTANCE`: ngưỡng match cho tracking
+
+Nếu cần giảm detect người bị che khuất, tăng dần:
+
+- `MIN_BBOX_AREA_PX`
+- `MIN_BBOX_AREA_RATIO`
+- `MIN_BBOX_ASPECT_RATIO`
+
+## Định dạng output `dataset_2d_full.npz`
+
+Các key chính:
+
+- `x`: tọa độ joints đã normalize/align
+- `y`: one-hot label
+- `label`: nhãn class dạng số
+- `confidence`: confidence của joints
+- `frames_cnt`: số frame hợp lệ mỗi sample
+- `names`: tên sequence
+- `global_origin_xy`: gốc tọa độ dùng cho normalize
+
+## Ghi chú
+
+- Nếu không có `statistics/label.txt` và `statistics/skes_available_name.txt`, pipeline vẫn chạy với fallback label mặc định `0`.
+- `demo_test.py` vẫn còn hàm verify/visualize trong code, nhưng CLI hiện tại không expose các mode này.

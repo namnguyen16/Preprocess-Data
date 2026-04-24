@@ -207,7 +207,7 @@ def get_raw_skes_data_2d():
 if __name__ == '__main__':
     save_path = './'
 
-    skes_path = r"C:\Projects\preprocessing\skeletons"
+    skes_path = osp.join(save_path, 'skeletons')
     stat_path = osp.join(save_path, 'statistics')
     if not osp.exists('./raw_data'):
         os.makedirs('./raw_data')

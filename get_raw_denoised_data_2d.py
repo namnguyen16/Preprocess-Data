@@ -7,7 +7,7 @@ import logging
 
 import numpy as np
 
-NUM_JOINTS = 17
+NUM_JOINTS = 26
 JOINTS_DIM = NUM_JOINTS * 2
 
 

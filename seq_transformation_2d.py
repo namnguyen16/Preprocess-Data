@@ -6,7 +6,7 @@ import pickle
 
 import numpy as np
 
-NUM_JOINTS = 17
+NUM_JOINTS = 26
 JOINTS_DIM = NUM_JOINTS * 2
 MAX_BODIES = 2
 LEFT_HIP_IDX = 11
@@ -36,6 +36,7 @@ def num_bodies_from_joints_dim(joints_dim):
 
 
 def seq_translation(skes_joints):
+    global_origins = np.zeros((len(skes_joints), 2), dtype=np.float32)
     for idx, ske_joints in enumerate(skes_joints):
         num_frames = ske_joints.shape[0]
         num_bodies = num_bodies_from_joints_dim(ske_joints.shape[1])
@@ -79,6 +80,7 @@ def seq_translation(skes_joints):
             origin = np.copy(right_hip)
         else:
             origin = np.copy(ske_joints[i, body_offset: body_offset + 2])
+        global_origins[idx] = origin.astype(np.float32)
 
         for f in range(num_frames):
             if num_bodies == 1:
@@ -94,7 +96,7 @@ def seq_translation(skes_joints):
 
         skes_joints[idx] = ske_joints
 
-    return skes_joints
+    return skes_joints, global_origins
 
 
 def align_frames(skes_joints, frames_cnt):
@@ -166,7 +168,31 @@ def sync_processed_samples(skes_name, label, raw_skes_data):
     return kept_names, np.asarray(kept_labels, dtype=int)
 
 
-def save_dataset(skes_joints, skes_confidence, label, frames_cnt, skes_name, save_name):
+def load_labels_and_names(raw_skes_data):
+    has_label_file = osp.exists(label_file)
+    has_skes_name_file = osp.exists(skes_name_file)
+
+    if has_label_file and has_skes_name_file:
+        label = np.loadtxt(label_file, dtype=int)
+        if label.ndim == 0:
+            label = np.array([label])
+
+        with open(skes_name_file, 'r', encoding='utf-8') as fr:
+            skes_name = [line.strip() for line in fr if line.strip()]
+
+        return sync_processed_samples(skes_name, label, raw_skes_data)
+
+    # Fallback for unlabeled datasets: keep raw sequence order and assign class 0.
+    fallback_names = [sample['name'] for sample in raw_skes_data]
+    fallback_labels = np.zeros(len(raw_skes_data), dtype=int)
+    print(
+        'Statistics labels/names not found. '
+        'Using default metadata from raw_skes_data_2d.pkl with label=0.'
+    )
+    return fallback_names, fallback_labels
+
+
+def save_dataset(skes_joints, skes_confidence, label, frames_cnt, skes_name, global_origin_xy, save_name):
     labels_vector = one_hot_vector(label)
     np.savez(
         save_name,
@@ -176,16 +202,11 @@ def save_dataset(skes_joints, skes_confidence, label, frames_cnt, skes_name, sav
         confidence=skes_confidence,
         frames_cnt=frames_cnt,
         names=np.array(skes_name, dtype=str),
+        global_origin_xy=global_origin_xy.astype(np.float32),
     )
 
 
 if __name__ == '__main__':
-    label = np.loadtxt(label_file, dtype=int)
-
-    frames_cnt = np.loadtxt(frames_file, dtype=int)
-    with open(skes_name_file, 'r', encoding='utf-8') as fr:
-        skes_name = [line.strip() for line in fr if line.strip()]
-
     with open(raw_skes_joints_pkl, 'rb') as fr:
         skes_joints = pickle.load(fr)
 
@@ -195,11 +216,15 @@ if __name__ == '__main__':
     with open(osp.join(root_path, 'raw_data', 'raw_skes_data_2d.pkl'), 'rb') as fr:
         raw_skes_data = pickle.load(fr)
 
-    skes_name, label = sync_processed_samples(skes_name, label, raw_skes_data)
+    frames_cnt = np.loadtxt(frames_file, dtype=int)
+    if frames_cnt.ndim == 0:
+        frames_cnt = np.array([frames_cnt])
+
+    skes_name, label = load_labels_and_names(raw_skes_data)
 
     if len(frames_cnt) != len(raw_skes_data):
         raise ValueError('frames_cnt_2d.txt khong khop voi raw_skes_data_2d.pkl.')
-    skes_joints = seq_translation(skes_joints)
+    skes_joints, global_origin_xy = seq_translation(skes_joints)
     skes_joints = align_frames(skes_joints, frames_cnt)
     skes_confidence = align_confidence(skes_confidence, frames_cnt)
 
@@ -212,5 +237,6 @@ if __name__ == '__main__':
         label,
         frames_cnt,
         skes_name,
+        global_origin_xy,
         'dataset_2d_full.npz',
     )

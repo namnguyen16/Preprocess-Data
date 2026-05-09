@@ -6,3 +6,4 @@ models
 pyproject.toml
 uv.lock
 data
+send.sh

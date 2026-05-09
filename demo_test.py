@@ -13,8 +13,9 @@ from ultralytics import YOLO
 INPUT_W = 192
 INPUT_H = 256
 NUM_JOINTS = 26
-MAX_BODIES = 2
+MAX_BODIES = 4
 JOINTS_DIM = NUM_JOINTS * 2
+DEFAULT_OUTPUT_FPS = 30.0
 
 MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32)
 STD = np.array([58.395, 57.12, 57.375], dtype=np.float32)
@@ -139,7 +140,12 @@ def run_step(script_path: Path):
     subprocess.run(cmd, check=True)
 
 
-def visualize_preprocessed_skeleton(project_root: Path, input_video: Path, output_video: Path):
+def visualize_preprocessed_skeleton(
+    project_root: Path,
+    input_video: Path,
+    output_video: Path,
+    output_fps: float | None = None,
+):
     dataset_path = project_root / "dataset_2d_full.npz"
     if not dataset_path.exists():
         raise FileNotFoundError(f"Dataset not found: {dataset_path}")
@@ -161,11 +167,14 @@ def visualize_preprocessed_skeleton(project_root: Path, input_video: Path, outpu
 
     in_fps = cap.get(cv2.CAP_PROP_FPS)
     if in_fps <= 0:
-        in_fps = 30.0
+        in_fps = DEFAULT_OUTPUT_FPS
+    if output_fps is not None and output_fps > 0:
+        in_fps = float(output_fps)
 
     frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap.release()
 
     print(f"\n--- Video Info ---")
     print(f"Input: {input_video}")
@@ -198,7 +207,8 @@ def visualize_preprocessed_skeleton(project_root: Path, input_video: Path, outpu
                 offset = body_idx * JOINTS_DIM
                 joints = frame_joints[offset:offset + JOINTS_DIM].reshape(-1, 2)
 
-                valid_mask = np.any(joints != 0, axis=1)
+                frame_conf = confidence[0, frame_idx, body_idx, :, 0]
+                valid_mask = frame_conf > 0
                 if not np.any(valid_mask):
                     continue
 
@@ -396,44 +406,216 @@ def resolve_model_path(project_root: Path, model_filename: str, model_dir: str, 
     return (project_root / model_dir / model_filename).resolve()
 
 
-def run_video_demo(
+def run_model_demo(
     project_root: Path,
     input_video: Path,
     output_video: Path,
     model_dir: str = "models",
     yolo_model_path: str | None = None,
     pose_model_path: str | None = None,
+    output_fps: float | None = None,
 ):
-    yolo_model = resolve_model_path(project_root, "yolov8n.pt", model_dir, yolo_model_path)
-    pose_model = resolve_model_path(project_root, "rtmpose_s.onnx", model_dir, pose_model_path)
+    yolo_path = resolve_model_path(project_root, "yolov8n.pt", model_dir, yolo_model_path)
+    pose_path = resolve_model_path(project_root, "rtmpose_s.onnx", model_dir, pose_model_path)
+    if not yolo_path.exists():
+        raise FileNotFoundError(f"Missing YOLO model: {yolo_path}")
+    if not pose_path.exists():
+        raise FileNotFoundError(f"Missing RTMPose model: {pose_path}")
 
-    if not yolo_model.exists():
-        raise FileNotFoundError(f"Missing model: {yolo_model}")
-    if not pose_model.exists():
-        raise FileNotFoundError(f"Missing model: {pose_model}")
-    if not input_video.exists():
-        raise FileNotFoundError(f"Missing input video: {input_video}")
-
-    print("Loading YOLO detector...")
-    yolo = YOLO(str(yolo_model))
-
-    print("Loading RTMPose...")
-    session = ort.InferenceSession(
-        str(pose_model),
+    detector = YOLO(str(yolo_path))
+    pose_session = ort.InferenceSession(
+        str(pose_path),
         providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
     )
-    input_name = session.get_inputs()[0].name
+    pose_input_name = pose_session.get_inputs()[0].name
 
     cap = cv2.VideoCapture(str(input_video))
     if not cap.isOpened():
         raise RuntimeError(f"Cannot open input video: {input_video}")
 
-    in_fps = cap.get(cv2.CAP_PROP_FPS)
-    if in_fps <= 0:
-        in_fps = 30.0
-
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if fps <= 0:
+        fps = DEFAULT_OUTPUT_FPS
+    if output_fps is not None and output_fps > 0:
+        fps = float(output_fps)
     frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    output_video.parent.mkdir(parents=True, exist_ok=True)
+    writer = cv2.VideoWriter(
+        str(output_video),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        fps,
+        (frame_w, frame_h),
+    )
+
+    print(f"Running model-direct demo: {input_video} -> {output_video}")
+    frame_idx = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        results = detector(frame, conf=0.6, classes=[0], verbose=False)[0]
+        if results.boxes is not None and len(results.boxes) > 0:
+            boxes = results.boxes.xyxy.cpu().numpy()
+            for x1, y1, x2, y2 in boxes:
+                center, scale = bbox_xyxy_to_center_scale(x1, y1, x2, y2)
+                trans = get_affine_transform(center, scale)
+                crop = cv2.warpAffine(frame, trans, (INPUT_W, INPUT_H), flags=cv2.INTER_LINEAR)
+                input_tensor = preprocess(crop)
+                simcc_x, simcc_y = pose_session.run(None, {pose_input_name: input_tensor})
+                keypoints = decode(simcc_x, simcc_y)
+                inv_trans = cv2.invertAffineTransform(trans)
+                draw_pose(frame, keypoints, inv_trans)
+
+        cv2.putText(
+            frame,
+            f"Model Direct - Frame {frame_idx + 1}/{total_frames}",
+            (20, 36),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 0),
+            2,
+        )
+        writer.write(frame)
+        frame_idx += 1
+
+    cap.release()
+    writer.release()
+    print(f"Saved model-direct video: {output_video} ({frame_idx} frames)")
+
+
+def run_video_demo(
+    project_root: Path,
+    input_video: Path,
+    output_video: Path,
+    dataset_npz: str = "dataset_2d_full.npz",
+    model_dir: str = "models",
+    yolo_model_path: str | None = None,
+    pose_model_path: str | None = None,
+    output_fps: float | None = None,
+):
+    dataset_path = Path(dataset_npz)
+    if not dataset_path.is_absolute():
+        dataset_path = (project_root / dataset_path).resolve()
+    if not dataset_path.exists():
+        raise FileNotFoundError(f"Missing dataset npz: {dataset_path}")
+
+    print(f"Loading dataset: {dataset_path}")
+    data = np.load(dataset_path)
+
+    required_keys = ["x", "frames_cnt", "confidence"]
+    for k in required_keys:
+        if k not in data.files:
+            raise KeyError(f"Missing key '{k}' in {dataset_path}")
+
+    x = data["x"]
+    frames_cnt = data["frames_cnt"]
+    confidence = data["confidence"]
+    names = data["names"] if "names" in data.files else None
+    global_origin_xy = data["global_origin_xy"] if "global_origin_xy" in data.files else None
+
+    if x.ndim != 3 or x.shape[0] == 0:
+        raise ValueError(f"Invalid x shape in dataset: {x.shape}")
+
+    sample_indices = [0]
+    if names is not None:
+        input_stem = input_video.stem
+        name_list = [str(n) for n in names]
+        if input_stem in name_list:
+            sample_indices = [name_list.index(input_stem)]
+        else:
+            person_prefix = f"{input_stem}__p"
+            matched_persons = [idx for idx, n in enumerate(name_list) if n.startswith(person_prefix)]
+            if matched_persons:
+                sample_indices = matched_persons
+            else:
+                print(
+                    f"Warning: cannot find sample name '{input_stem}' in {dataset_path.name}. "
+                    "Using first sample instead."
+                )
+    sample_name = (
+        str(names[sample_indices[0]]) if names is not None else f"sample_{sample_indices[0]}"
+    )
+    total_frames = max(int(frames_cnt[idx]) for idx in sample_indices)
+    if total_frames <= 0:
+        raise ValueError(f"frames_cnt for selected sample(s) must be > 0, got {total_frames}")
+
+    per_sample_body_data = []
+    per_sample_conf = []
+    for sample_idx in sample_indices:
+        sample_data = x[sample_idx]
+        sample_frames = int(frames_cnt[sample_idx])
+        sample_frames = min(sample_frames, sample_data.shape[0])
+        if sample_frames <= 0:
+            continue
+
+        total_joint_dim = sample_data.shape[1]
+        if total_joint_dim % JOINTS_DIM != 0:
+            raise ValueError(
+                f"Invalid joint dim in x: {total_joint_dim}, cannot split by JOINTS_DIM={JOINTS_DIM}"
+            )
+        body_slots_from_x = total_joint_dim // JOINTS_DIM
+        body_slots_from_conf = confidence.shape[2]
+        num_bodies = min(body_slots_from_x, body_slots_from_conf)
+        if num_bodies <= 0:
+            raise ValueError(
+                f"Invalid body slots inferred from dataset: x={body_slots_from_x}, confidence={body_slots_from_conf}"
+            )
+
+        body_data = sample_data[:sample_frames, : num_bodies * JOINTS_DIM].reshape(
+            sample_frames, num_bodies, NUM_JOINTS, 2
+        )
+        body_conf = confidence[sample_idx, :sample_frames, :num_bodies, :, 0]
+
+        # Pad to same frame length for unified rendering across persons/samples.
+        if sample_frames < total_frames:
+            padded_body_data = np.zeros((total_frames, num_bodies, NUM_JOINTS, 2), dtype=body_data.dtype)
+            padded_body_conf = np.zeros((total_frames, num_bodies, NUM_JOINTS), dtype=body_conf.dtype)
+            padded_body_data[:sample_frames] = body_data
+            padded_body_conf[:sample_frames] = body_conf
+            body_data = padded_body_data
+            body_conf = padded_body_conf
+
+        per_sample_body_data.append(body_data)
+        per_sample_conf.append(body_conf)
+
+    if not per_sample_body_data:
+        raise ValueError(f"No valid sample data found for video '{input_video.stem}' in {dataset_path}")
+
+    body_data = np.concatenate(per_sample_body_data, axis=1)
+    conf_data = np.concatenate(per_sample_conf, axis=1)
+    num_bodies = body_data.shape[1]
+    if global_origin_xy is not None:
+        origin_x, origin_y = map(float, global_origin_xy[sample_idx])
+    else:
+        origin_x, origin_y = 0.0, 0.0
+
+    valid = np.any(body_data != 0, axis=3)
+    projected_xy = body_data.copy()
+    projected_xy[..., 0] += origin_x
+    projected_xy[..., 1] += origin_y
+
+    if np.any(valid):
+        valid_x = projected_xy[..., 0][valid]
+        valid_y = projected_xy[..., 1][valid]
+        min_x, max_x = float(valid_x.min()), float(valid_x.max())
+        min_y, max_y = float(valid_y.min()), float(valid_y.max())
+    else:
+        min_x, max_x, min_y, max_y = 0.0, 640.0, 0.0, 480.0
+
+    pad = 40
+    span_w = max_x - min_x
+    span_h = max_y - min_y
+    frame_w = max(640, int(np.ceil(span_w + 2 * pad)))
+    frame_h = max(480, int(np.ceil(span_h + 2 * pad)))
+    offset_x = pad - min_x
+    offset_y = pad - min_y
+    in_fps = DEFAULT_OUTPUT_FPS
+    if output_fps is not None and output_fps > 0:
+        in_fps = float(output_fps)
 
     output_video.parent.mkdir(parents=True, exist_ok=True)
     writer = cv2.VideoWriter(
@@ -443,111 +625,124 @@ def run_video_demo(
         (frame_w, frame_h),
     )
 
-    prev_time = time.time()
     frame_idx = 0
+    for frame_idx in range(total_frames):
+        frame = np.zeros((frame_h, frame_w, 3), dtype=np.uint8)
+        frame[:] = (20, 20, 20)
 
-    while True:
-        frame_start = time.time()
-        ret, frame = cap.read()
-        if not ret:
-            break
-
-        frame_pose_time = 0.0
-        num_person = 0
-
-        t0 = time.time()
-        results = yolo(frame, conf=0.5, classes=[0], verbose=False)
-        detect_time = (time.time() - t0) * 1000
-
-        for r in results:
-            if r.boxes is None:
+        for body_idx in range(num_bodies):
+            joints = body_data[frame_idx, body_idx]
+            frame_conf = conf_data[frame_idx, body_idx]
+            valid_mask = frame_conf > 0
+            if not np.any(valid_mask):
                 continue
-            for box in r.boxes.xyxy.cpu().numpy():
-                x1, y1, x2, y2 = map(int, box)
 
-                center, scale = bbox_xyxy_to_center_scale(x1, y1, x2, y2)
-                trans = get_affine_transform(center, scale)
+            pts = [(-1, -1)] * NUM_JOINTS
+            for j_idx, (jx, jy) in enumerate(joints):
+                if not valid_mask[j_idx]:
+                    continue
+                px = int(round(jx + origin_x + offset_x))
+                py = int(round(jy + origin_y + offset_y))
+                px = max(0, min(px, frame_w - 1))
+                py = max(0, min(py, frame_h - 1))
+                pts[j_idx] = (px, py)
+                color = (0, 255, 255) if body_idx == 0 else (255, 0, 255)
+                cv2.circle(frame, (px, py), 4, color, -1)
 
-                crop = cv2.warpAffine(
-                    frame,
-                    trans,
-                    (INPUT_W, INPUT_H),
-                    flags=cv2.INTER_LINEAR,
-                )
-                input_tensor = preprocess(crop)
+            for i, j in SKELETON:
+                if pts[i] != (-1, -1) and pts[j] != (-1, -1):
+                    color = (0, 255, 0) if body_idx == 0 else (255, 100, 0)
+                    cv2.line(frame, pts[i], pts[j], color, 2, cv2.LINE_AA)
 
-                pose_start = time.time()
-                simcc_x, simcc_y = session.run(None, {input_name: input_tensor})
-                pose_time = (time.time() - pose_start) * 1000
-
-                frame_pose_time += pose_time
-                num_person += 1
-
-                keypoints = decode(simcc_x, simcc_y)
-                inv_trans = cv2.invertAffineTransform(trans)
-                draw_pose(frame, keypoints, inv_trans)
-
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 255), 2)
-
-        pose_avg = frame_pose_time / num_person if num_person > 0 else 0.0
-
-        now = time.time()
-        fps = 1.0 / (now - prev_time) if now > prev_time else 0.0
-        prev_time = now
-
-        total_frame_time = (time.time() - frame_start) * 1000
-
-        cv2.putText(frame, f"FPS: {fps:.2f}", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2)
-        cv2.putText(frame, f"Detect: {detect_time:.2f} ms", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
-        cv2.putText(frame, f"Pose/frame: {frame_pose_time:.2f} ms", (20, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
-        cv2.putText(frame, f"Pose/person: {pose_avg:.2f} ms", (20, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
-        cv2.putText(frame, f"People: {num_person}", (20, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
-        cv2.putText(frame, f"Total frame: {total_frame_time:.2f} ms", (20, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
+        cv2.putText(frame, f"Sample: {sample_name}", (20, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (220, 220, 220), 2)
+        cv2.putText(frame, f"Frame: {frame_idx + 1}/{total_frames}", (20, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (220, 220, 220), 2)
+        cv2.putText(frame, f"Source: {dataset_path.name}", (20, frame_h - 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (180, 180, 180), 2)
 
         writer.write(frame)
-        frame_idx += 1
 
-    cap.release()
     writer.release()
 
-    print(f"Saved demo video: {output_video} ({frame_idx} frames)")
+    print(f"Saved demo video from NPZ: {output_video} ({total_frames} frames)")
+
+
+def collect_input_videos(project_root: Path, input_path_arg: str) -> list[Path]:
+    input_path = Path(input_path_arg)
+    if not input_path.is_absolute():
+        input_path = (project_root / input_path).resolve()
+
+    if input_path.is_file():
+        return [input_path]
+
+    if not input_path.is_dir():
+        raise FileNotFoundError(f"Input path is not a file or directory: {input_path}")
+
+    video_exts = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"}
+    videos = sorted([p for p in input_path.rglob("*") if p.is_file() and p.suffix.lower() in video_exts])
+    if not videos:
+        raise FileNotFoundError(f"No video files found in directory tree: {input_path}")
+    return videos
+
+
+def resolve_dataset_for_video(project_root: Path, dataset_arg: str, video_path: Path) -> str:
+    dataset_path = Path(dataset_arg)
+    if not dataset_path.is_absolute():
+        dataset_path = (project_root / dataset_path).resolve()
+
+    if dataset_path.is_dir():
+        matched = dataset_path / f"{video_path.stem}.npz"
+        if not matched.exists():
+            raise FileNotFoundError(
+                f"Missing NPZ for video '{video_path.name}': expected {matched}"
+            )
+        return str(matched)
+
+    return str(dataset_path)
+
+
+def resolve_person_datasets_for_video(project_root: Path, dataset_arg: str, video_path: Path) -> list[Path]:
+    dataset_path = Path(dataset_arg)
+    if not dataset_path.is_absolute():
+        dataset_path = (project_root / dataset_path).resolve()
+    if not dataset_path.exists():
+        raise FileNotFoundError(
+            f"Per-person dataset directory does not exist: {dataset_path}"
+        )
+    if not dataset_path.is_dir():
+        raise FileNotFoundError(
+            f"--dataset-npz must be a directory in test-person mode, got: {dataset_path}"
+        )
+
+    matched = sorted(dataset_path.glob(f"{video_path.stem}__p*.npz"))
+    if not matched:
+        raise FileNotFoundError(
+            f"Missing per-person NPZ for video '{video_path.name}' in {dataset_path}"
+        )
+    return matched
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Demo full preprocess pipeline and RTMPose video inference.")
-    mode_group = parser.add_mutually_exclusive_group()
-    mode_group.add_argument(
-        "-full",
-        "--full",
-        action="store_true",
-        help="Run full pipeline: preprocess + demo video output",
-    )
-    mode_group.add_argument(
-        "--pre",
-        action="store_true",
-        help="Run preprocess pipeline only",
-    )
-    mode_group.add_argument(
-        "--demo",
-        action="store_true",
-        help="Run demo video only",
+    parser = argparse.ArgumentParser(description="Run preprocess or test demos (model-direct + NPZ).")
+    parser.add_argument(
+        "--mode",
+        choices=["full", "test", "test-person"],
+        default="full",
+        help="full: run preprocess pipeline; test: export model-direct + combined NPZ; test-person: export one NPZ video per person file",
     )
     parser.add_argument(
         "--input-video",
         "-i",
-        default="data/video.mp4",
-        help="Input video path",
-    )
-    parser.add_argument(
-        "--output-video",
-        "-o",
-        default="output.mp4",
-        help="Output video path for demo mode",
+        default="data",
+        help="Input video file or directory containing videos",
     )
     parser.add_argument(
         "--model-dir",
         default="models",
         help="Directory containing yolov8n.pt and rtmpose_s.onnx (relative to project root)",
+    )
+    parser.add_argument(
+        "--dataset-npz",
+        default="dataset_2d_full.npz",
+        help="Path to preprocessed dataset (.npz) used in test mode.",
     )
     parser.add_argument(
         "--yolo-model",
@@ -559,6 +754,27 @@ def parse_args():
         default=None,
         help="Explicit path to RTMPose model (.onnx). Overrides --model-dir if provided.",
     )
+    parser.add_argument(
+        "--fps",
+        type=float,
+        default=None,
+        help="Override output video FPS for both model-direct and NPZ demos.",
+    )
+    parser.add_argument(
+        "--output-dir-model",
+        default="output_model_direct",
+        help="Output directory for model-direct videos in test mode.",
+    )
+    parser.add_argument(
+        "--output-dir-npz",
+        default="output_npz",
+        help="Output directory for NPZ videos in test mode.",
+    )
+    parser.add_argument(
+        "--output-dir-person",
+        default="output_npz_person",
+        help="Output directory for per-person NPZ videos in test-person mode.",
+    )
     return parser.parse_args()
 
 
@@ -566,22 +782,76 @@ def main():
     args = parse_args()
     project_root = Path(__file__).resolve().parent
 
-    # Default behavior if no mode flag is provided: run full pipeline.
-    run_full = args.full or (not args.pre and not args.demo)
-
-    if args.pre or run_full:
+    if args.mode == "full":
         run_preprocess_pipeline(project_root)
+    elif args.mode == "test":
+        videos = collect_input_videos(project_root, args.input_video)
+        output_dir_model = (project_root / args.output_dir_model).resolve() if not Path(args.output_dir_model).is_absolute() else Path(args.output_dir_model)
+        output_dir_npz = (project_root / args.output_dir_npz).resolve() if not Path(args.output_dir_npz).is_absolute() else Path(args.output_dir_npz)
+        output_dir_model.mkdir(parents=True, exist_ok=True)
+        output_dir_npz.mkdir(parents=True, exist_ok=True)
 
-    if args.demo or run_full:
-        run_video_demo(
-            project_root=project_root,
-            input_video=(project_root / args.input_video).resolve() if not Path(args.input_video).is_absolute() else Path(args.input_video),
-            output_video=(project_root / args.output_video).resolve() if not Path(args.output_video).is_absolute() else Path(args.output_video),
-            model_dir=args.model_dir,
-            yolo_model_path=args.yolo_model,
-            pose_model_path=args.pose_model,
-        )
+        print(f"Found {len(videos)} input video(s).")
+        for video_path in videos:
+            print(f"\n=== Processing: {video_path.name} ===")
+            model_output = output_dir_model / f"{video_path.stem}.mp4"
+            npz_output = output_dir_npz / f"{video_path.stem}.mp4"
+            dataset_for_video = resolve_dataset_for_video(project_root, args.dataset_npz, video_path)
 
+            run_model_demo(
+                project_root=project_root,
+                input_video=video_path,
+                output_video=model_output,
+                model_dir=args.model_dir,
+                yolo_model_path=args.yolo_model,
+                pose_model_path=args.pose_model,
+                output_fps=args.fps,
+            )
+            run_video_demo(
+                project_root=project_root,
+                input_video=video_path,
+                output_video=npz_output,
+                dataset_npz=dataset_for_video,
+                model_dir=args.model_dir,
+                yolo_model_path=args.yolo_model,
+                pose_model_path=args.pose_model,
+                output_fps=args.fps,
+            )
 
+    elif args.mode == "test-person":
+        videos = collect_input_videos(project_root, args.input_video)
+        output_dir_person = (project_root / args.output_dir_person).resolve() if not Path(args.output_dir_person).is_absolute() else Path(args.output_dir_person)
+        output_dir_person.mkdir(parents=True, exist_ok=True)
+        missing_person_npz_videos = []
+
+        print(f"Found {len(videos)} input video(s).")
+        for video_path in videos:
+            print(f"\n=== Processing per-person: {video_path.name} ===")
+            try:
+                person_datasets = resolve_person_datasets_for_video(project_root, args.dataset_npz, video_path)
+            except FileNotFoundError as exc:
+                print(f"[WARN] {exc}")
+                missing_person_npz_videos.append(video_path.name)
+                continue
+
+            print(f"Found {len(person_datasets)} person npz file(s)")
+            for person_npz in person_datasets:
+                output_video = output_dir_person / f"{person_npz.stem}.mp4"
+                run_video_demo(
+                    project_root=project_root,
+                    input_video=video_path,
+                    output_video=output_video,
+                    dataset_npz=str(person_npz),
+                    model_dir=args.model_dir,
+                    yolo_model_path=args.yolo_model,
+                    pose_model_path=args.pose_model,
+                    output_fps=args.fps,
+                )
+
+        if missing_person_npz_videos:
+            print(
+                "\nSkipped videos without per-person NPZ: "
+                + ", ".join(missing_person_npz_videos)
+            )
 if __name__ == "__main__":
     main()

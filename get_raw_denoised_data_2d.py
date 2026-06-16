@@ -7,7 +7,7 @@ import logging
 
 import numpy as np
 
-NUM_JOINTS = 17
+NUM_JOINTS = 26
 JOINTS_DIM = NUM_JOINTS * 2
 
 
@@ -23,7 +23,8 @@ if not osp.exists(actors_info_dir):
     os.mkdir(actors_info_dir)
 
 missing_count = 0
-noise_len_thres = 11
+# Keep short-lived tracks to preserve direct-model person count in exported NPZ.
+noise_len_thres = 2
 noise_spr_thres1 = 0.8
 noise_spr_thres2 = 0.69754
 
@@ -123,10 +124,8 @@ def denoising_bodies_data(bodies_data):
     if len(bodies_data) == 1:
         return list(bodies_data.items()), noise_info_len
 
-    bodies_data, noise_info_spr = denoising_by_spread(ske_name, bodies_data)
-
-    if len(bodies_data) == 1:
-        return list(bodies_data.items()), noise_info_len + noise_info_spr
+    # Disable spread-based denoising to avoid dropping valid persons.
+    noise_info_spr = ''
 
     bodies_motion = []
     for (body_id, body_data) in bodies_data.items():
@@ -144,8 +143,15 @@ def get_one_actor_points(body_data, num_frames):
     joints = np.zeros((num_frames, JOINTS_DIM), dtype=np.float32)
     confidence = np.zeros((num_frames, NUM_JOINTS, 1), dtype=np.float32)
     start, end = body_data['interval'][0], body_data['interval'][-1]
-    joints[start:end + 1] = body_data['joints'].reshape(-1, JOINTS_DIM)
-    confidence[start:end + 1] = body_data['confidence'].reshape(-1, NUM_JOINTS, 1)
+    actor_joints = body_data['joints'].reshape(-1, JOINTS_DIM)
+    actor_conf = body_data['confidence'].reshape(-1, NUM_JOINTS, 1)
+    write_start = max(0, start)
+    write_end = min(num_frames, end + 1)
+    write_len = max(0, write_end - write_start)
+    if write_len > 0:
+        copy_len = min(write_len, actor_joints.shape[0], actor_conf.shape[0])
+        joints[write_start:write_start + copy_len] = actor_joints[:copy_len]
+        confidence[write_start:write_start + copy_len] = actor_conf[:copy_len]
 
     return joints, confidence
 
@@ -178,7 +184,7 @@ def get_bodies_info(bodies_data):
     return bodies_info + '\n'
 
 
-def get_two_actors_points(bodies_data):
+def get_multi_actors_points(bodies_data, max_bodies=None):
     ske_name = bodies_data['name']
     num_frames = bodies_data['num_frames']
     bodies_info = get_bodies_info(bodies_data['data'])
@@ -186,52 +192,40 @@ def get_two_actors_points(bodies_data):
     bodies_data, noise_info = denoising_bodies_data(bodies_data)
     bodies_info += noise_info
 
+    if max_bodies is None:
+        max_bodies = max(1, len(bodies_data))
+
     if len(bodies_data) == 0:
         fail_logger_1.info('%s\tall bodies removed after denoising', ske_name)
-        joints = np.zeros((num_frames, JOINTS_DIM * 2), dtype=np.float32)
-        confidence = np.zeros((num_frames, 2, NUM_JOINTS, 1), dtype=np.float32)
+        joints = np.zeros((num_frames, JOINTS_DIM * max_bodies), dtype=np.float32)
+        confidence = np.zeros((num_frames, max_bodies, NUM_JOINTS, 1), dtype=np.float32)
         bodies_info += 'All bodies were removed after denoising.'
         with open(osp.join(actors_info_dir, ske_name + '.txt'), 'w') as fw:
             fw.write(bodies_info + '\n')
         return joints, confidence
 
-    if len(bodies_data) == 1:
-        body_id, body_data = bodies_data[0]
-        joints, confidence = get_one_actor_points(body_data, num_frames)
-        bodies_info += 'Main actor: %s' % body_id
-    else:
-        joints = np.zeros((num_frames, JOINTS_DIM * 2), dtype=np.float32)
-        confidence = np.zeros((num_frames, 2, NUM_JOINTS, 1), dtype=np.float32)
+    selected = bodies_data[:max_bodies]
+    joints = np.zeros((num_frames, JOINTS_DIM * max_bodies), dtype=np.float32)
+    confidence = np.zeros((num_frames, max_bodies, NUM_JOINTS, 1), dtype=np.float32)
+    bodies_info += '\nSelected bodies (track/motion order):\n'
 
-        body_id, actor1 = bodies_data[0]
-        start1, end1 = actor1['interval'][0], actor1['interval'][-1]
-        joints[start1:end1 + 1, :JOINTS_DIM] = actor1['joints'].reshape(-1, JOINTS_DIM)
-        confidence[start1:end1 + 1, 0] = actor1['confidence'].reshape(-1, NUM_JOINTS, 1)
-        actor1_info = '{:^17}\t{}\t{:^8}\n'.format('Actor1', 'Interval', 'Motion') + \
-                      '{}\t{:^8}\t{:f}\n'.format(body_id, str([start1, end1]), actor1['motion'])
-        del bodies_data[0]
-
-        actor2_info = '{:^17}\t{}\t{:^8}\n'.format('Actor2', 'Interval', 'Motion')
-        start2, end2 = [0, 0]
-
-        while len(bodies_data) > 0:
-            body_id, actor = bodies_data[0]
-            start, end = actor['interval'][0], actor['interval'][-1]
-            if min(end1, end) - max(start1, start) <= 0:
-                joints[start:end + 1, :JOINTS_DIM] = actor['joints'].reshape(-1, JOINTS_DIM)
-                confidence[start:end + 1, 0] = actor['confidence'].reshape(-1, NUM_JOINTS, 1)
-                actor1_info += '{}\t{:^8}\t{:f}\n'.format(body_id, str([start, end]), actor['motion'])
-                start1 = min(start, start1)
-                end1 = max(end, end1)
-            elif min(end2, end) - max(start2, start) <= 0:
-                joints[start:end + 1, JOINTS_DIM:] = actor['joints'].reshape(-1, JOINTS_DIM)
-                confidence[start:end + 1, 1] = actor['confidence'].reshape(-1, NUM_JOINTS, 1)
-                actor2_info += '{}\t{:^8}\t{:f}\n'.format(body_id, str([start, end]), actor['motion'])
-                start2 = min(start, start2)
-                end2 = max(end, end2)
-            del bodies_data[0]
-
-        bodies_info += ('\n' + actor1_info + '\n' + actor2_info)
+    for slot_idx, (body_id, actor) in enumerate(selected):
+        col_start = slot_idx * JOINTS_DIM
+        col_end = col_start + JOINTS_DIM
+        start, end = actor['interval'][0], actor['interval'][-1]
+        actor_joints = actor['joints'].reshape(-1, JOINTS_DIM)
+        actor_conf = actor['confidence'].reshape(-1, NUM_JOINTS, 1)
+        write_start = max(0, start)
+        write_end = min(num_frames, end + 1)
+        write_len = max(0, write_end - write_start)
+        if write_len > 0:
+            copy_len = min(write_len, actor_joints.shape[0], actor_conf.shape[0])
+            joints[write_start:write_start + copy_len, col_start:col_end] = actor_joints[:copy_len]
+            confidence[write_start:write_start + copy_len, slot_idx] = actor_conf[:copy_len]
+        bodies_info += (
+            f"Actor{slot_idx + 1}\t{body_id}\t{str([start, end])}\t"
+            f"{actor.get('motion', 0.0):.6f}\n"
+        )
 
     with open(osp.join(actors_info_dir, ske_name + '.txt'), 'w') as fw:
         fw.write(bodies_info + '\n')
@@ -260,8 +254,7 @@ def get_raw_denoised_data_2d():
             body_data = list(bodies_data['data'].values())[0]
             joints, confidence = get_one_actor_points(body_data, num_frames)
         else:
-            joints, confidence = get_two_actors_points(bodies_data)
-            joints, confidence = remove_missing_frames(ske_name, joints, confidence)
+            joints, confidence = get_multi_actors_points(bodies_data)
             num_frames = joints.shape[0]
 
         raw_denoised_joints.append(joints)
